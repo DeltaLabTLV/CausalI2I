@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, TensorDataset
 from datetime import datetime
 
 import random, numpy as np
@@ -24,6 +24,7 @@ class SASRecTorch(nn.Module):
     def __init__(
         self,
         num_items: int,
+        num_months: int,
         max_seq_len: int = 50,
         d_model: int = 128,
         n_heads: int = 2,
@@ -36,6 +37,7 @@ class SASRecTorch(nn.Module):
         fix_seed(42)
         
         self.num_items = num_items
+        self.num_months = num_months
         self.max_seq_len = max_seq_len
         self.d_model = d_model
         self.n_heads = n_heads
@@ -48,6 +50,7 @@ class SASRecTorch(nn.Module):
         # === Embeddings === #
         self.item_embedding = nn.Embedding(num_items + 1, d_model, padding_idx=self.padding_idx)
         self.pos_embedding = nn.Embedding(max_seq_len, d_model)
+        self.month_embedding = nn.Embedding(num_months, d_model)
 
         # === Transformer encoder === #
         encoder_layer = nn.TransformerEncoderLayer(
@@ -88,25 +91,26 @@ class SASRecTorch(nn.Module):
         h = self.encoder(x, mask=mask)             # (batch, L, d_model)
         return h
 
-    def predict_scores(self, seq, candidates):
+    def predict_scores(self, seq, candidates, month_id):
         """
         seq: (batch, L)
         candidates: (batch, C) or (C,)
-        Returns:
+        month_id: (batch,)
+        Returns: 
             scores: (batch, C)
         """
         if candidates.dim() == 1:
             candidates = candidates.unsqueeze(0).expand(seq.size(0), -1)
 
-        h = self.forward(seq)                     # (batch, L, d_model)
-        last_state = h[:, -1, :]                  # (batch, d_model)
+        h = self.forward(seq)                                      # (batch, L, d_model)
+        last_state = h[:, -1, :] + self.month_embedding(month_id)  # (batch, d_model)
 
-        cand_emb = self.item_embedding(candidates)  # (batch, C, d_model)
+        cand_emb = self.item_embedding(candidates)                 # (batch, C, d_model)
 
-        scores = (last_state.unsqueeze(1) * cand_emb).sum(-1)  # (batch, C)
+        scores = (last_state.unsqueeze(1) * cand_emb).sum(-1)      # (batch, C)
         return scores
     
-    def sasrec_nextitem_loss(self, seq):
+    def sasrec_nextitem_loss(self, seq, month_id):
         """
         SASRec loss:
         For each timestep t, predict next item with
@@ -119,8 +123,8 @@ class SASRecTorch(nn.Module):
         h = self.forward(seq)                        # (B, L, d_model)
 
         # inputs are positions 0..L-2
-        h_in = h[:, :-1, :]                           # (B, L-1, d)
-        pos_items = seq[:, 1:]                        # (B, L-1)
+        h_in = h[:, :-1, :] + self.month_embedding(month_id[:, 1:])  # (B, L-1, d)
+        pos_items = seq[:, 1:]                                       # (B, L-1)
 
         # mask padding
         valid = (seq[:, :-1] != self.padding_idx) & (pos_items != self.padding_idx)
@@ -168,6 +172,8 @@ class SASRecTorch(nn.Module):
         self,
         train_dataset,        # expected: numpy array or torch tensor, shape (N, max_seq_len)
         valid_dataset=None,   # same
+        train_months=None,
+        valid_months=None,
         batch_size=128,
         lr=1e-3,
         weight_decay=0.0,
@@ -188,16 +194,22 @@ class SASRecTorch(nn.Module):
         # ------- Convert raw arrays to PyTorch datasets -------- #
         # train_dataset: (N, L)
         train_tensor = torch.as_tensor(train_dataset, dtype=torch.long)
+        train_month_tensor = torch.as_tensor(train_months, dtype=torch.long)
         train_loader = DataLoader(
-            train_tensor, 
-            batch_size=batch_size, 
+            TensorDataset(train_tensor, train_month_tensor),
+            batch_size=batch_size,
             shuffle=True,
             worker_init_fn=lambda worker_id: np.random.seed(42 + worker_id),
-            generator=torch.Generator().manual_seed(42))
+            generator=torch.Generator().manual_seed(42),
+        )
 
         if valid_dataset is not None:
             valid_tensor = torch.as_tensor(valid_dataset, dtype=torch.long)
-            valid_loader = DataLoader(valid_tensor, batch_size=batch_size)
+            valid_month_tensor = torch.as_tensor(valid_months, dtype=torch.long)
+            valid_loader = DataLoader(
+                TensorDataset(valid_tensor, valid_month_tensor),
+                batch_size=batch_size,
+            )
         else:
             valid_loader = None
 
@@ -206,8 +218,8 @@ class SASRecTorch(nn.Module):
 
         n_batches = len(train_loader)
 
-        print("Epoch | T-Loss | V-Loss | Pctl  | HR10  | NDCG  | Cosθ  | Elapsed Time")
-        print("======|========|========|=======|=======|=======|=======|=============")
+        print("Epoch | T-Loss | V-Loss | MPR   | Cosθ  | Elapsed Time")
+        print("======|========|========|=======|=======|=============")
 
         from datetime import datetime
         start_time = datetime.now()
@@ -226,7 +238,7 @@ class SASRecTorch(nn.Module):
             batch_id = 1
 
             # ---------------- TRAINING ---------------- #
-            for seq_batch in train_loader:
+            for seq_batch, month_batch in train_loader:
                 print(
                     f"... Training: Batch {batch_id}/{n_batches} ({batch_id/n_batches:.1%})        ",
                     end="\r",
@@ -234,10 +246,11 @@ class SASRecTorch(nn.Module):
                 batch_id += 1
 
                 seq_batch = seq_batch.to(self.device)
+                month_batch = month_batch.to(self.device)
 
                 optimizer.zero_grad()
 
-                loss = self.sasrec_nextitem_loss(seq_batch)
+                loss = self.sasrec_nextitem_loss(seq_batch, month_batch)
                 loss.backward()
                 optimizer.step()
 
@@ -263,25 +276,22 @@ class SASRecTorch(nn.Module):
             with torch.no_grad():
                 self.eval()
                 val_total = 0.0
-                metrics_accum = {
-                    "percentile": [],
-                    "HR10": [],
-                    "NDCG": [],
-                }
+                percentile_accum = []
 
                 val_batches = len(valid_loader)
                 val_id = 1
 
-                for seq_batch in valid_loader:
+                for seq_batch, month_batch in valid_loader:
                     print(
                         f"... Validating: Batch {val_id}/{val_batches} ({val_id/val_batches:.1%})        ",
                         end="\r",
                     )
                     val_id += 1
                     seq_batch = seq_batch.to(self.device)
+                    month_batch = month_batch.to(self.device)
 
                     # BCE loss
-                    loss = self.sasrec_nextitem_loss(seq_batch)
+                    loss = self.sasrec_nextitem_loss(seq_batch, month_batch)
                     val_total += loss.item()
 
                     # ---------- Classification-based metrics (Paper: 100 negatives) ----------
@@ -295,33 +305,20 @@ class SASRecTorch(nn.Module):
 
                     # ====== Compute logits efficiently ======
                     h = self.forward(seq_eval)                                       # (B,L,d)
-                    h_last = h[:, -1, :]                                             # (B,d)
+                    h_last = h[:, -1, :] + self.month_embedding(month_batch[:, -1])   # (B,d)
                     cand_emb = self.item_embedding(candidates)                       # (B,101,d)
                     logits = (h_last.unsqueeze(1) * cand_emb).sum(-1)                # (B,101)
 
                     # ====== Ranking ======
                     sorted_idx = torch.argsort(logits, dim=1, descending=True)
-    
-                    # HR@10
-                    hit = (sorted_idx[:, :10] == 0).any(dim=1).float().mean().item()
-
-                    # NDCG
                     true_ranks = (sorted_idx == 0).nonzero()[:, 1].float()           # (B,)
-                    ndcg = (1.0 / torch.log2(true_ranks + 2)).mean().item()
-
-                    # Percentile
                     percentile = (1 - true_ranks / 100.0).mean().item()
-
-                    metrics_accum["HR10"].append(hit)
-                    metrics_accum["NDCG"].append(ndcg)
-                    metrics_accum["percentile"].append(percentile)
+                    percentile_accum.append(percentile)
 
                 val_loss = val_total / len(valid_loader)
 
                 # aggregate
-                mean_p = float(torch.tensor(metrics_accum["percentile"]).mean())
-                mean_hr = float(torch.tensor(metrics_accum["HR10"]).mean())
-                mean_ndcg = float(torch.tensor(metrics_accum["NDCG"]).mean())
+                mean_p = float(torch.tensor(percentile_accum).mean())
 
             elapsed = (datetime.now() - start_time).total_seconds()
 
@@ -334,8 +331,6 @@ class SASRecTorch(nn.Module):
                 f" {avg_loss:.3f} |", 
                 f" {val_loss:.3f} |", 
                 f"{mean_p:.3f} |", 
-                f"{mean_hr:.3f} |", 
-                f"{mean_ndcg:.3f} |", 
                 f"{cosθ} |", 
                 f"    {elapsed_str}"
             )
@@ -347,6 +342,7 @@ class SASRecTorch(nn.Module):
         checkpoint = {
             "state_dict": self.state_dict(),
             "num_items": self.num_items,
+            "num_months": self.num_months,
             "max_seq_len": self.max_seq_len,
             "d_model": self.d_model,
             "n_heads": self.n_heads,
@@ -370,10 +366,12 @@ class SASRecTorch(nn.Module):
         checkpoint = torch.load(path, map_location=map_location, weights_only=False)
         self.load_state_dict(checkpoint["state_dict"])
         self.num_items = checkpoint.get("num_items", self.num_items)
+        self.num_months = checkpoint.get("num_months", self.num_months)
         self.max_seq_len = checkpoint.get("max_seq_len", self.max_seq_len)
         self.device = checkpoint.get("device", self.device)
         print(f"Model loaded from {path}.")
         print(f"num_items:     {self.num_items}")
+        print(f"num_months:    {self.num_months}")
         print(f"max_seq_len:   {self.max_seq_len}")
         print(f"device:        {self.device}")
         print(f"batch_size:    {checkpoint.get('batch_size', None)}")
